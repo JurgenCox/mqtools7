@@ -6,8 +6,8 @@
 		public override bool MatchToleranceInPpmDefault => true;
 		public override double DeNovoToleranceDefault => 25;
 		public override bool DeNovoToleranceInPpmDefault => true;
-		public override double DeisotopeToleranceDefault => 0.01;
-		public override bool DeisotopeToleranceInPpmDefault => false;
+		public override double DeisotopeToleranceDefault => 10;
+		public override bool DeisotopeToleranceInPpmDefault => true;
 		public override bool DeisotopeDefault => true;
 		public override bool HigherChargesDefault => true;
 		public override bool WaterDefault => true;
