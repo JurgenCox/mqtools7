@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Threading.Tasks;
 using MqApi.Generic;
 using MqApi.Matrix;
 using MqApi.Num;
@@ -413,6 +414,8 @@ namespace PerseusPluginLib.Utils{
 			double[][] pvals1, double[][] fdrs1, double[][] diffs1, double[][] statCol1, string[][][] significant1,
 			out string[][] sig, out string[] testNames, string mainSuffix, bool paired){
 			int ntests = firstGroupInds.Count;
+			// Threads for the permutation-based FDR.
+			int nthreads = processInfo?.NumThreads ?? 1;
 			double[][] pvalsS0 = new double[ntests][];
 			List<string>[] sigCol = null;
 			if (significant1 != null){
@@ -436,7 +439,7 @@ namespace PerseusPluginLib.Utils{
 					fdrs1Name,
 					diffs1Name, statCol1Name, significant1Name, pvals1, fdrs1, diffs1, statCol1, significant1, itest,
 					sigCol,
-					out testNames[itest], mainSuffix, paired);
+					out testNames[itest], mainSuffix, paired, nthreads);
 				if (!string.IsNullOrEmpty(err)){
 					processInfo.ErrString = err;
 					sig = null;
@@ -481,7 +484,7 @@ namespace PerseusPluginLib.Utils{
 			double[][] pvals1,
 			double[][] fdrs1, double[][] diffs1, double[][] statCol1, string[][][] significant1, int ind,
 			List<string>[] sigCol,
-			out string suffix, string mainSuffix, bool paired){
+			out string suffix, string mainSuffix, bool paired, int nthreads){
 			bool randomized = indMap != null;
 			bool addQval = qval && truncation != TestTruncation.Pvalue;
 			string[][] groupCol = mdata.GetCategoryRowAt(groupInd);
@@ -562,7 +565,8 @@ namespace PerseusPluginLib.Utils{
 				minNumValidValuesMode,
 				minPercValidValues, minPercValidValuesMode, out pvalsS0, randomized, addQval, plotNames, pvals1Name,
 				fdrs1Name,
-				diffs1Name, statCol1Name, significant1Name, pvals1, fdrs1, diffs1, statCol1, significant1, ind, paired);
+				diffs1Name, statCol1Name, significant1Name, pvals1, fdrs1, diffs1, statCol1, significant1, ind, paired,
+				nthreads);
 			if (significant1 != null){
 				for (int i = 0; i < significant1[ind].Length; i++){
 					if (significant1[ind][i].Length > 0){
@@ -580,7 +584,7 @@ namespace PerseusPluginLib.Utils{
 			IList<string> fdrs1Name, IList<string> diffs1Name, IList<string> statCol1Name,
 			IList<string> significant1Name,
 			IList<double[]> pvals1, IList<double[]> fdrs1, IList<double[]> diffs1, IList<double[]> statCol1,
-			IList<string[][]> significant1, int ind, bool paired){
+			IList<string[][]> significant1, int ind, bool paired, int nthreads){
 			double[] pvals = new double[data.RowCount];
 			pvalsS0 = new double[data.RowCount];
 			double[] diffs = new double[data.RowCount];
@@ -625,7 +629,7 @@ namespace PerseusPluginLib.Utils{
 						string[][] significantX = CalcPermutationBasedFdr(pvalsS0.SubArray(validRows), nrand, data,
 							test,
 							test1, side, colInd1, colInd2, s0, threshold, colIndsPreserve1, colIndsPreserve2, validRows,
-							out fdrsX, paired);
+							out fdrsX, paired, nthreads);
 						significant = new string[data.RowCount][];
 						fdrs = new double[data.RowCount];
 						for (int i = 0; i < significant.Length; i++){
@@ -661,8 +665,8 @@ namespace PerseusPluginLib.Utils{
 				significant1[ind] = significant;
 			}
 		}
-		private static void CalcTest(TwoSampleTest test, OneSampleTest test1, bool paired, double[] vals1,
-			double[] vals2,
+		private static void CalcTest(TwoSampleTest test, OneSampleTest test1, bool paired, IList<double> vals1,
+			IList<double> vals2,
 			double s0, TestSide side, out double diff, out double pval, out double pvalS0, out double statS0){
 			double both;
 			double left;
@@ -682,8 +686,8 @@ namespace PerseusPluginLib.Utils{
 			pval = side == TestSide.Both ? both : (side == TestSide.Left ? right : left);
 			pvalS0 = side == TestSide.Both ? bothS0 : (side == TestSide.Left ? rightS0 : leftS0);
 		}
-		private static double[] Diff(double[] vals1, double[] vals2){
-			double[] result = new double[vals1.Length];
+		private static double[] Diff(IList<double> vals1, IList<double> vals2){
+			double[] result = new double[vals1.Count];
 			for (int i = 0; i < result.Length; i++){
 				result[i] = vals1[i] - vals2[i];
 			}
@@ -748,57 +752,83 @@ namespace PerseusPluginLib.Utils{
 			TwoSampleTest test, OneSampleTest test1, TestSide side, int[] colInd1, int[] colInd2, double s0,
 			double threshold,
 			List<int[]> colIndsPreserve1, List<int[]> colIndsPreserve2, List<int> validRows, out double[] fdrs,
-			bool paired){
-			List<double> pq = new List<double>();
-			List<int> indices = new List<int>();
-			for (int i = 0; i < pvalsS0.Count; i++){
-				pq.Add(pvalsS0[i]);
-				indices.Add(i);
-			}
+			bool paired, int nthreads){
+			// Randomizations are drawn sequentially and each writes into its own block of pv,
+			// so the results do not depend on the number of threads.
+			int nrand = Math.Max(nperm, 0);
 			Random2 r2 = new Random2(7);
-			for (int p = 0; p < nperm; p++){
-				int[] colInd1P = null;
-				int[] colInd2P = null;
-				bool[] pairedPerm = null;
+			int[][] colInds1P = new int[nrand][];
+			int[][] colInds2P = new int[nrand][];
+			bool[][] pairedPerms = new bool[nrand][];
+			for (int p = 0; p < nrand; p++){
 				if (!paired){
 					if (colIndsPreserve1 != null){
-						BalancedPermutationsSubgroups(colIndsPreserve1, colIndsPreserve2, out colInd1P, out colInd2P,
-							r2);
+						BalancedPermutationsSubgroups(colIndsPreserve1, colIndsPreserve2, out colInds1P[p],
+							out colInds2P[p], r2);
 					} else{
-						BalancedPermutations(colInd1, colInd2, out colInd1P, out colInd2P, r2);
+						BalancedPermutations(colInd1, colInd2, out colInds1P[p], out colInds2P[p], r2);
 					}
 				} else{
-					pairedPerm = new bool[colInd1.Length];
+					bool[] pairedPerm = new bool[colInd1.Length];
 					for (int i = 0; i < colInd1.Length / 2; i++){
 						pairedPerm[i] = true;
 					}
-					pairedPerm = pairedPerm.SubArray(r2.NextPermutation(pairedPerm.Length));
-				}
-				foreach (int row in validRows){
-					double[] vals1;
-					double[] vals2;
-					if (!paired){
-						vals1 = GetValues(row, colInd1P, data, true);
-						vals2 = GetValues(row, colInd2P, data, true);
-					} else{
-						vals1 = GetValues(row, colInd1, data, false);
-						vals2 = GetValues(row, colInd2, data, false);
-						for (int i = 0; i < pairedPerm.Length; i++){
-							if (pairedPerm[i]){
-								double tmp = vals2[i];
-								vals2[i] = vals1[i];
-								vals1[i] = tmp;
-							}
-						}
-					}
-					CalcTest(test, test1, paired, vals1, vals2, s0, side, out double _, out double _, out double p1,
-						out double _);
-					pq.Add(p1);
-					indices.Add(-1);
+					pairedPerms[p] = pairedPerm.SubArray(r2.NextPermutation(pairedPerm.Length));
 				}
 			}
-			double[] pv = pq.ToArray();
-			int[] inds = indices.ToArray();
+			// Read the used columns of the valid rows once.
+			List<int> usedCols = new List<int>();
+			int[] newIndex = new int[data.ColumnCount];
+			int[][] cols1P = RenumberColumns(paired ? new[]{colInd1} : colInds1P, newIndex, usedCols);
+			int[][] cols2P = RenumberColumns(paired ? new[]{colInd2} : colInds2P, newIndex, usedCols);
+			int nvalid = validRows.Count;
+			double[][] rows = new double[nvalid][];
+			for (int k = 0; k < nvalid; k++){
+				rows[k] = new double[usedCols.Count];
+				for (int j = 0; j < usedCols.Count; j++){
+					rows[k][j] = data.Values.Get(validRows[k], usedCols[j]);
+				}
+			}
+			int nreal = pvalsS0.Count;
+			double[] pv = new double[checked(nreal + nrand * nvalid)];
+			int[] inds = new int[pv.Length];
+			for (int i = 0; i < nreal; i++){
+				pv[i] = pvalsS0[i];
+				inds[i] = i;
+			}
+			Array.Fill(inds, -1, nreal, pv.Length - nreal);
+			ParallelOptions options = new ParallelOptions{MaxDegreeOfParallelism = nthreads > 0 ? nthreads : -1};
+			Parallel.For(0, nrand, options, p => {
+				int[] cols1 = cols1P[paired ? 0 : p];
+				int[] cols2 = cols2P[paired ? 0 : p];
+				double[] vals1 = new double[cols1.Length];
+				double[] vals2 = new double[cols2.Length];
+				int offset = nreal + p * nvalid;
+				for (int k = 0; k < nvalid; k++){
+					double[] row = rows[k];
+					if (!paired){
+						int n1 = CopyValidValues(row, cols1, vals1);
+						int n2 = CopyValidValues(row, cols2, vals2);
+						CalcTest(test, test1, false, new ArraySegment<double>(vals1, 0, n1),
+							new ArraySegment<double>(vals2, 0, n2), s0, side, out _, out _, out pv[offset + k], out _);
+					} else{
+						// As in the unrandomized paired test, invalid values are kept.
+						bool[] swap = pairedPerms[p];
+						for (int i = 0; i < cols1.Length; i++){
+							vals1[i] = row[cols1[i]];
+						}
+						for (int i = 0; i < cols2.Length; i++){
+							vals2[i] = row[cols2[i]];
+						}
+						for (int i = 0; i < swap.Length; i++){
+							if (swap[i]){
+								(vals1[i], vals2[i]) = (vals2[i], vals1[i]);
+							}
+						}
+						CalcTest(test, test1, true, vals1, vals2, s0, side, out _, out _, out pv[offset + k], out _);
+					}
+				}
+			});
 			int[] o = pv.Order();
 			double forw = 0;
 			double rev = 0;
@@ -825,6 +855,33 @@ namespace PerseusPluginLib.Utils{
 				result[o1[i]] = new[]{"+"};
 			}
 			return result;
+		}
+		// Maps colInds to positions in usedCols, appending columns not seen before.
+		private static int[][] RenumberColumns(int[][] colInds, int[] newIndex, List<int> usedCols){
+			int[][] result = new int[colInds.Length][];
+			for (int p = 0; p < colInds.Length; p++){
+				result[p] = new int[colInds[p].Length];
+				for (int k = 0; k < colInds[p].Length; k++){
+					int col = colInds[p][k];
+					if (newIndex[col] == 0){
+						usedCols.Add(col);
+						newIndex[col] = usedCols.Count;
+					}
+					result[p][k] = newIndex[col] - 1;
+				}
+			}
+			return result;
+		}
+		// Copies the finite values of row at cols into buffer and returns their count.
+		private static int CopyValidValues(double[] row, int[] cols, double[] buffer){
+			int n = 0;
+			foreach (int col in cols){
+				double val = row[col];
+				if (!double.IsNaN(val) && !double.IsInfinity(val)){
+					buffer[n++] = val;
+				}
+			}
+			return n;
 		}
 		private static int GetValidCount(int row, IEnumerable<int> cols, IMatrixData data){
 			int c = 0;
